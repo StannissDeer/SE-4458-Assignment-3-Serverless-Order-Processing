@@ -1,0 +1,40 @@
+flowchart LR
+    User(["Customer order<br/>(JSON file)"])
+    S3In[("Amazon S3<br/>Orders bucket<br/>orders/*.json")]
+    Rule["Amazon EventBridge<br/>Rule"]
+    Sched["Amazon EventBridge<br/>Scheduler<br/>Demo: 5 min / Prod: 23:00"]
+
+    subgraph SFN ["AWS Step Functions (Standard)"]
+        OrderWF["Order Processing<br/>Workflow"]
+        ReportWF["Reporting<br/>Workflow"]
+    end
+
+    subgraph FN ["AWS Lambda"]
+        OrderFn["11 order functions"]
+        ReportFn["2 report functions"]
+    end
+
+    subgraph DDB ["Amazon DynamoDB"]
+        Cust[("Customers")]
+        Prod[("Products")]
+        Pay[("Payments")]
+        Ord[("Orders<br/>+ report index")]
+    end
+
+    S3Rep[("Amazon S3<br/>Reports bucket")]
+    CW["Amazon CloudWatch<br/>Logs, metrics, alarms"]
+
+    User -->|"upload"| S3In
+    S3In -->|"Object Created"| Rule
+    Rule -->|"StartExecution"| OrderWF
+    Sched -->|"StartExecution"| ReportWF
+    OrderWF -->|"invoke"| OrderFn
+    ReportWF -->|"invoke"| ReportFn
+    OrderFn --> Cust
+    OrderFn --> Prod
+    OrderFn --> Pay
+    OrderFn --> Ord
+    ReportFn -->|"query"| Ord
+    ReportFn -->|"save report"| S3Rep
+    SFN -.->|"logs, metrics"| CW
+    FN -.->|"logs, metrics"| CW

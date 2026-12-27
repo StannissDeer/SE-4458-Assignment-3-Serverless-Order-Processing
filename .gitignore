@@ -1,0 +1,7 @@
+.aws-sam/
+samconfig.toml
+.env
+*.pem
+__pycache__/
+.pytest_cache/
+.venv/

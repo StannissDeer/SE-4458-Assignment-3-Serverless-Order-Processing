@@ -1,0 +1,49 @@
+flowchart TB
+    Start(["New order event"])
+    V["1. validate_order<br/>(Read from S3, validate, merge lines)"]
+    R["2. register_order<br/>(Conditional write on orderId)"]
+    Valid{"Choice:<br/>Valid order?"}
+    DupEnd(["Succeed:<br/>Duplicate ignored"])
+
+    subgraph ParallelBlock ["3. Parallel state"]
+        CC["check_customer"]
+        subgraph MapBlock ["Map state (each product)"]
+            CP["check_product"]
+        end
+    end
+
+    Choice{"4. Choice:<br/>Customer eligible and<br/>stock available?"}
+    Calc["5. calculate_total<br/>(Discount, delivery, freeze prices)"]
+    Res["6. reserve_inventory<br/>(Transaction, conflict: Retry)"]
+    Pay["7. process_payment<br/>(Temporary failure: Retry, max 3)"]
+    Conf["8. confirm_order"]
+    Comp["compensate_order<br/>(Refund payment, return stock)"]
+    Rej["reject_order"]
+    Notif["9. send_notification<br/>(Failure: Catch and record)"]
+    Result{"Choice:<br/>Result?"}
+    OkEnd(["Succeed:<br/>Order confirmed"])
+    RejEnd(["Succeed:<br/>Order rejected"])
+    FailEnd(["Fail:<br/>Technical error"])
+
+    Start --> V
+    V --> R
+    R -->|"Duplicate orderId"| DupEnd
+    R -->|"New order"| Valid
+    Valid -->|"Yes"| ParallelBlock
+    Valid -->|"No"| Rej
+    ParallelBlock --> Choice
+    Choice -->|"Yes"| Calc
+    Choice -->|"No"| Rej
+    Calc --> Res
+    Res -->|"Reserved"| Pay
+    Res -->|"InsufficientStockError"| Rej
+    Pay -->|"Paid"| Conf
+    Pay -->|"Declined or retries exhausted"| Comp
+    Conf -->|"Confirmed"| Notif
+    Conf -->|"Error after payment"| Comp
+    Comp --> Rej
+    Rej --> Notif
+    Notif --> Result
+    Result -->|"Confirmed"| OkEnd
+    Result -->|"Business rejection"| RejEnd
+    Result -->|"Technical error"| FailEnd

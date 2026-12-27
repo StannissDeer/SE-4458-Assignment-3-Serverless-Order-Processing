@@ -1,0 +1,94 @@
+{
+  "Comment": "Scheduled order report, started by EventBridge Scheduler",
+  "StartAt": "SummarizeOrders",
+  "TimeoutSeconds": 600,
+  "States": {
+    "SummarizeOrders": {
+      "Type": "Task",
+      "Comment": "Query the orders processed in the reporting window. No orders gives zeros.",
+      "Resource": "${SummarizeOrdersFunctionArn}",
+      "TimeoutSeconds": 130,
+      "Parameters": {
+        "scheduledTime.$": "$.scheduledTime",
+        "windowHours.$": "$.windowHours"
+      },
+      "ResultPath": "$.summary",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 6,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "SaveReport"
+    },
+    "SaveReport": {
+      "Type": "Task",
+      "Comment": "Write the report to S3.",
+      "Resource": "${SaveReportFunctionArn}",
+      "TimeoutSeconds": 30,
+      "Parameters": {
+        "summary.$": "$.summary"
+      },
+      "ResultPath": "$.report",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 6,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "ReportSaved"
+    },
+    "ReportSaved": {
+      "Type": "Succeed"
+    },
+    "ReportFailed": {
+      "Type": "Fail",
+      "Error": "ReportFailed",
+      "Cause": "The report could not be created. See the failed state in the execution history."
+    }
+  }
+}

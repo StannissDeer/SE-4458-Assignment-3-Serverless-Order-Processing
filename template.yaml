@@ -1,0 +1,471 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: SE 4458 - Serverless order processing with AWS Step Functions
+
+Parameters:
+  ReportScheduleExpression:
+    Type: String
+    Default: cron(0 23 * * ? *)
+    Description: When the report runs. Use "rate(5 minutes)" for the demonstration.
+  ReportScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: The schedule is off until you turn it on, to avoid unexpected runs.
+  ReportWindowHours:
+    Type: Number
+    Default: 24
+    MinValue: 1
+    Description: How many hours before the scheduled time the report covers.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+    Layers:
+      - !Ref CommonLayer
+    Environment:
+      Variables:
+        CUSTOMERS_TABLE: !Ref CustomersTable
+        PRODUCTS_TABLE: !Ref ProductsTable
+        ORDERS_TABLE: !Ref OrdersTable
+        PAYMENTS_TABLE: !Ref PaymentsTable
+
+Resources:
+  # No BuildMethod on purpose: the folder is zipped as it is, so the modules
+  # must already sit under python/ for Lambda to find them.
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      Description: Shared error classes and DynamoDB helpers
+      ContentUri: layers/common/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Delete
+
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: customerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customerId
+          KeyType: HASH
+
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+
+  # Order lines are embedded in the order as "items".
+  # processedDate/processedAt are written only when an order reaches a final
+  # status, so orders still in progress never appear in the report index.
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: processedDate
+          AttributeType: S
+        - AttributeName: processedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: processedDate-processedAt-index
+          KeySchema:
+            - AttributeName: processedDate
+              KeyType: HASH
+            - AttributeName: processedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - status
+              - totalCents
+
+  # One payment record per order: the key itself prevents a second charge.
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+
+  # ---------- Storage in S3 ----------
+  IncomingOrdersBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  # Reports go to their own bucket, which sends no events: a report can never
+  # start another workflow.
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+
+  # ---------- Lambda functions ----------
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/validate_order/
+      Handler: app.handler
+      Policies:
+        - S3ReadPolicy: { BucketName: !Ref IncomingOrdersBucket }
+
+  RegisterOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/register_order/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+
+  CheckCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/check_customer/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref CustomersTable }
+
+  CheckProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/check_product/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref ProductsTable }
+
+  CalculateTotalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/calculate_total/
+      Handler: app.handler
+      Policies:
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+
+  ReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/reserve_inventory/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref ProductsTable }
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/process_payment/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref PaymentsTable }
+        - DynamoDBWritePolicy: { TableName: !Ref PaymentsTable }
+
+  CompensateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/compensate_order/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref ProductsTable }
+        - DynamoDBWritePolicy: { TableName: !Ref PaymentsTable }
+
+  ConfirmOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/confirm_order/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+
+  RejectOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/reject_order/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+
+  SendNotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/send_notification/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBWritePolicy: { TableName: !Ref OrdersTable }
+
+  SummarizeOrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/summarize_orders/
+      Handler: app.handler
+      Timeout: 120
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref OrdersTable }
+
+  SaveReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/save_report/
+      Handler: app.handler
+      Environment:
+        Variables:
+          REPORTS_BUCKET: !Ref ReportsBucket
+      Policies:
+        - S3WritePolicy: { BucketName: !Ref ReportsBucket }
+
+  # ---------- Workflows ----------
+  OrderProcessingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/${AWS::StackName}-order_processing
+      RetentionInDays: 14
+
+  OrderProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachines/order_processing.asl.json
+      DefinitionSubstitutions:
+        ValidateOrderFunctionArn: !GetAtt ValidateOrderFunction.Arn
+        RegisterOrderFunctionArn: !GetAtt RegisterOrderFunction.Arn
+        CheckCustomerFunctionArn: !GetAtt CheckCustomerFunction.Arn
+        CheckProductFunctionArn: !GetAtt CheckProductFunction.Arn
+        CalculateTotalFunctionArn: !GetAtt CalculateTotalFunction.Arn
+        ReserveInventoryFunctionArn: !GetAtt ReserveInventoryFunction.Arn
+        ProcessPaymentFunctionArn: !GetAtt ProcessPaymentFunction.Arn
+        CompensateOrderFunctionArn: !GetAtt CompensateOrderFunction.Arn
+        ConfirmOrderFunctionArn: !GetAtt ConfirmOrderFunction.Arn
+        RejectOrderFunctionArn: !GetAtt RejectOrderFunction.Arn
+        SendNotificationFunctionArn: !GetAtt SendNotificationFunction.Arn
+        OrdersTableName: !Ref OrdersTable
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OrderProcessingLogGroup.Arn
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !GetAtt ValidateOrderFunction.Arn
+                - !GetAtt RegisterOrderFunction.Arn
+                - !GetAtt CheckCustomerFunction.Arn
+                - !GetAtt CheckProductFunction.Arn
+                - !GetAtt CalculateTotalFunction.Arn
+                - !GetAtt ReserveInventoryFunction.Arn
+                - !GetAtt ProcessPaymentFunction.Arn
+                - !GetAtt CompensateOrderFunction.Arn
+                - !GetAtt ConfirmOrderFunction.Arn
+                - !GetAtt RejectOrderFunction.Arn
+                - !GetAtt SendNotificationFunction.Arn
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+            # Log delivery actions do not support resource-level permissions.
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  OrderProcessingFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: An execution ended with a technical failure
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref OrderProcessingStateMachine
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ReportingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/${AWS::StackName}-reporting
+      RetentionInDays: 14
+
+  ReportingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachines/reporting.asl.json
+      DefinitionSubstitutions:
+        SummarizeOrdersFunctionArn: !GetAtt SummarizeOrdersFunction.Arn
+        SaveReportFunctionArn: !GetAtt SaveReportFunction.Arn
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ReportingLogGroup.Arn
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !GetAtt SummarizeOrdersFunction.Arn
+                - !GetAtt SaveReportFunction.Arn
+            # Log delivery actions do not support resource-level permissions.
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  ReportingFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: An execution ended with a technical failure
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref ReportingStateMachine
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ---------- Event-driven trigger: S3 -> EventBridge -> workflow ----------
+  NewOrderRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Start the order workflow for new orders/*.json files only
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref IncomingOrdersBucket
+          object:
+            key:
+              - wildcard: orders/*.json
+      Targets:
+        - Id: OrderProcessingWorkflow
+          Arn: !Ref OrderProcessingStateMachine
+          RoleArn: !GetAtt NewOrderRuleRole.Arn
+
+  NewOrderRuleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartOrderProcessing
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref OrderProcessingStateMachine
+
+  # ---------- Scheduled trigger: EventBridge Scheduler -> workflow ----------
+  ReportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Start the reporting workflow
+      State: !Ref ReportScheduleState
+      ScheduleExpression: !Ref ReportScheduleExpression
+      ScheduleExpressionTimezone: Europe/Istanbul
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Ref ReportingStateMachine
+        RoleArn: !GetAtt ReportScheduleRole.Arn
+        Input: !Sub '{"scheduledTime": "<aws.scheduler.scheduled-time>", "windowHours": ${ReportWindowHours}}'
+
+  ReportScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartReporting
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref ReportingStateMachine
+
+Outputs:
+  CustomersTableName:
+    Value: !Ref CustomersTable
+  ProductsTableName:
+    Value: !Ref ProductsTable
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  PaymentsTableName:
+    Value: !Ref PaymentsTable
+  IncomingOrdersBucketName:
+    Value: !Ref IncomingOrdersBucket
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+  OrderProcessingStateMachineArn:
+    Value: !Ref OrderProcessingStateMachine
+  ReportingStateMachineArn:
+    Value: !Ref ReportingStateMachine
