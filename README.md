@@ -2,6 +2,8 @@
 
 SE 4458 – Software for Large Scale Systems
 
+**Demonstration video:** [Watch on Google Drive](https://drive.google.com/file/d/1Ng-DMuLlG_LBVAFsX2sX_iNX4GG612HL/view)
+
 ## 1. Overview
 
 A customer order is uploaded to S3 as a JSON file. EventBridge starts a Step Functions workflow that validates the order, checks the customer and the products, reserves stock, charges the customer, confirms or rejects the order and notifies the customer. A second, scheduled workflow writes a summary of the processed orders to S3.
