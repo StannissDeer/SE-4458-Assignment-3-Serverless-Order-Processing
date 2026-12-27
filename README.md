@@ -15,6 +15,8 @@ A customer order is uploaded to S3 as a JSON file. EventBridge starts a Step Fun
 | `seed/` | Sample customers and products, and the loading script |
 | `orders/` | Order files for the test scenarios |
 | `tests/` | Automated tests that run without an AWS account |
+| `demo/` | Script that sends the demonstration orders and prints the results |
+| `docs/` | Architecture and workflow diagrams |
 
 ## 2. Architecture
 
@@ -55,6 +57,8 @@ How each error is handled:
 | `PermanentPaymentError` | no | return stock, reject |
 | Any other error | 2 times | refund, return stock, reject, execution **fails** |
 | Lambda throttling | 6 times | as above |
+
+If `ValidateOrder` or `RegisterOrder` still fails after its retries, the execution fails directly: nothing has been reserved or paid yet.
 
 End states: `OrderConfirmed`, `OrderRejected` and `DuplicateIgnored` succeed. `WorkflowFailed` and `ManualReviewRequired` fail.
 
@@ -169,6 +173,13 @@ DynamoDB, four tables, on-demand capacity. Money is stored as whole cents, time 
 - *Implementation:* `OrderResult` state.
 - *Limitation:* rejected orders must be looked up in the table or the report.
 
+**14. Unknown customer or product**
+- *Ambiguity:* the assignment covers blocked customers and insufficient stock, but not IDs that do not exist in the database.
+- *Decision:* the order is rejected, with `UNKNOWN_CUSTOMER` for a customer and `PRODUCT_UNAVAILABLE` for a product. If one product is unavailable, the whole order is rejected.
+- *Reason:* eligibility, price and stock can only come from the database, so such an order cannot be checked or priced.
+- *Implementation:* `check_customer`, `check_product` and the `CanBeProcessed` state.
+- *Limitation:* there is no partial delivery of the available products.
+
 ## 6. Deployment
 
 Requirements: an AWS account, AWS CLI, AWS SAM CLI, Python 3.10 or newer.
@@ -226,7 +237,7 @@ Load the seed data once, then upload the files in this order. An `orderId` works
 ## 8. Architecture and scalability questions
 
 **1. Why Standard Workflows?**
-An order here involves a payment, so reliability matters more than price. Standard Workflows run each execution exactly once, while asynchronous Express Workflows may run one more than once. Standard also keeps the full history in the console, which shows which state failed and how it was retried. An execution takes seconds, so the 5-minute limit of Express would not be a problem, and Express would be cheaper: a two-item order uses about 20 state transitions, so 100,000 orders are about 2 million transitions, or roughly $50 at $0.000025 each. For a sustained high volume, Express would be worth considering, because the conditional writes already make the steps safe to repeat. The reporting workflow runs a few times a day, so its cost does not matter.
+An order here involves a payment, so reliability matters more than price. Standard Workflows run each execution exactly once, while asynchronous Express Workflows may run one more than once. Standard also keeps the full history in the console, which shows which state failed and how it was retried. An execution takes seconds, so the 5-minute limit of Express would not be a problem, and Express would be cheaper: a two-item order uses about 20 state transitions, so 100,000 orders are about 2 million transitions, or roughly $50 at $0.000025 each. For a sustained high volume, Express would be worth considering, because the conditional writes already make the steps safe to repeat. The reporting workflow runs once a day in production, so its cost does not matter.
 
 **2. Why DynamoDB?**
 Almost every access is by a known key: one customer, one product, one order. The two hard rules, no duplicate orders and no negative stock, are single conditional writes. Each Lambda invocation uses HTTP requests, so there is no connection pool to exhaust; with RDS, many concurrent invocations would need RDS Proxy. On-demand capacity grows with the traffic. The limits are single hot items: many orders for one product compete for one record, and all orders of a day share one partition of the report index (100,000 per hour is about 28 writes per second, far below the 1,000 per second of a partition).
